@@ -1,0 +1,62 @@
+// Отдельное приложение 02_Inference.qvf. Контур wlarf-dec-jun-v3.
+SET DecimalSep='.';
+SET ThousandSep=' ';
+SET DateFormat='DD.MM.YYYY';
+LET vThreshold=0.18;
+
+MapCriticality:
+MAPPING LOAD incident_id, [Критичность]
+FROM [lib://SOC/iavd_incidents_raw3_target.parquet] (parquet);
+
+Inference:
+LOAD
+    pred_id,
+    incident_id,
+    Date(Floor([Дата])) as PredictionDate,
+    y,
+    If(Match(y,0,1),Dual(If(y=1,'Инцидент','Легитимно'),y)) as FactLabel,
+    y_pred as StoredPrediction,
+    y_pred_proba,
+    If(Match(y,0,1) and IsNum(y_pred_proba) and y_pred_proba>=0 and y_pred_proba<=1,1,0) as ValidLabel,
+    ApplyMap('MapCriticality',incident_id,'Нет карточки / значения') as Criticality,
+    risk_level,
+    latency_s,
+    inference_s,
+    transformation_s,
+    construction_s
+FROM [lib://SOC/MODEL_PREDICTIONS_target.parquet] (parquet);
+
+// Задержка: таблица длинного формата. Связь — только pred_id.
+Latency:
+CrossTable(Stage,Seconds,1)
+LOAD pred_id, latency_s as [Полный запрос], inference_s as [Инференс],
+     transformation_s as [Преобразование], construction_s as [Сборка]
+RESIDENT Inference;
+
+// Независимый sweep для всей бинарно размеченной выборки.
+// Графики Sweep явно подписать «Весь период, без учёта фильтров».
+// Разрешение 0.005; рабочий порог 0.18 входит в сетку.
+FOR vI=0 TO 200
+    LET vTau=Num($(vI)/200,'0.000','.','');
+    IF $(vI)=0 THEN
+        Sweep:
+        LOAD $(vTau) as SweepThreshold,
+             Sum(If(y=1 and y_pred_proba>=$(vTau),1,0)) as SweepTP,
+             Sum(If(y=1 and y_pred_proba<$(vTau),1,0)) as SweepFN,
+             Sum(If(y=0 and y_pred_proba>=$(vTau),1,0)) as SweepFP,
+             Sum(If(y=0 and y_pred_proba<$(vTau),1,0)) as SweepTN
+        RESIDENT Inference WHERE ValidLabel=1;
+    ELSE
+        CONCATENATE(Sweep)
+        LOAD $(vTau) as SweepThreshold,
+             Sum(If(y=1 and y_pred_proba>=$(vTau),1,0)) as SweepTP,
+             Sum(If(y=1 and y_pred_proba<$(vTau),1,0)) as SweepFN,
+             Sum(If(y=0 and y_pred_proba>=$(vTau),1,0)) as SweepFP,
+             Sum(If(y=0 and y_pred_proba<$(vTau),1,0)) as SweepTN
+        RESIDENT Inference WHERE ValidLabel=1;
+    ENDIF
+NEXT vI
+
+// Матрица ошибок в native pivot: связь факта через y и отдельная
+// категория прогноза через выражение If(y_pred_proba >= $(vThreshold),...).
+// Текущие TP/FN/FP/TN рассчитываются мерами, а не сохранённым StoredPrediction.

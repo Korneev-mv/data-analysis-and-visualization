@@ -1,0 +1,26 @@
+// Отдельное приложение 01_SOC_Cards.qvf
+// Создать folder connection SOC к папке data (см. README).
+SET DecimalSep='.';
+SET ThousandSep=' ';
+SET DateFormat='DD.MM.YYYY';
+SET FirstWeekDay=0;
+SET DayNames='Пн;Вт;Ср;Чт;Пт;Сб;Вс';
+
+Cards:
+LOAD
+    EntityId,
+    Timestamp([Создан]) as Created,
+    Date(Floor([Создан])) as CardDate,
+    Hour([Создан]) as CardHour,
+    WeekDay([Создан],0) as CardWeekDay,
+    If(IsNull([Вердикт]) or Len(Trim([Вердикт]))=0,'Нет значения',[Вердикт]) as Verdict,
+    If([Вердикт]='False Positive',1,0) as IsFP,
+    If(IsNull([Наименование]),'Нет значения',[Наименование]) as Rule,
+    If(IsNull([Критичность]),'Нет значения',[Критичность]) as Criticality,
+    [Источник инцидента] as Source,
+    [Группа устранения] as ResolutionGroup,
+    Timestamp([Дата закрытия (факт)]) as ClosedAt,
+    [Время решения]/3600 as RawDurationHours,
+    If(IsNum([Создан]) and IsNum([Дата закрытия (факт)]) and [Дата закрытия (факт)]>=[Создан],24*([Дата закрытия (факт)]-[Создан])) as DurationHours,
+    If(IsNum([Создан]) and IsNum([Дата закрытия (факт)]) and [Дата закрытия (факт)]>=[Создан],Ceil(24*([Дата закрытия (факт)]-[Создан]))) as DurationUpperHour
+FROM [lib://SOC/iavd_incidents_raw_target.parquet] (parquet);

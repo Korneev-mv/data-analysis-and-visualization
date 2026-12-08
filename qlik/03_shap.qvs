@@ -1,0 +1,130 @@
+// Отдельное приложение 03_SHAP.qvf. Контур lgbm_gate1__v001.
+// Соединение SOC указывает на data; архив BI_parquet_files.zip распакован.
+SET DecimalSep='.';
+SET ThousandSep=' ';
+SET DateFormat='DD.MM.YYYY';
+LET vShapThreshold=0.019259;
+
+Cards:
+LOAD Text(EntityId) as EntityId,
+     rule as Rule, criticality as Criticality, verdict as Verdict, y as FactY,
+     len_cmdline, len_commands, len_playbook, len_description, len_comment, len_object_links,
+     sample_set as SampleSet
+FROM [lib://SOC/BI_parquet_files/dim_cards.parquet] (parquet);
+
+MapFact:
+MAPPING LOAD EntityId,FactY RESIDENT Cards;
+MapRule:
+MAPPING LOAD EntityId,Rule RESIDENT Cards;
+MapCrit:
+MAPPING LOAD EntityId,Criticality RESIDENT Cards;
+
+Features:
+LOAD source_column as Feature,
+     card_field as CardField, kind as FeatureKind, [group] as FeatureGroup,
+     If(WildMatch(Lower(source_column),'*наименование*','rule','freq_rule') or
+        WildMatch(Lower(card_field),'*наименование*','*правило корреляции siem*','rule'),1,0) as IsRuleFeature
+FROM [lib://SOC/BI_parquet_files/dim_features.parquet] (parquet);
+MapRuleFeature:
+MAPPING LOAD Feature,IsRuleFeature RESIDENT Features;
+
+ScoreRaw:
+LOAD Text(entity_id) as ScoreEntity,
+     model as ScoreModel, split as ScoreSplit, score as RawProbability, y_pred as RawPrediction
+FROM [lib://SOC/BI_parquet_files/fact_score.parquet] (parquet);
+
+// Неоднозначные значения (разные оценки одного ключа) не принимаются.
+ScoreBySplit:
+LOAD ScoreEntity & '|' & ScoreModel & '|' & ScoreSplit as ScoreKey,
+     If(Min(RawProbability)=Max(RawProbability),Min(RawProbability)) as Probability,
+     If(Min(RawPrediction)=Max(RawPrediction),Min(RawPrediction)) as Prediction
+RESIDENT ScoreRaw GROUP BY ScoreEntity,ScoreModel,ScoreSplit;
+MapScore:
+MAPPING LOAD ScoreKey,Probability RESIDENT ScoreBySplit;
+MapPrediction:
+MAPPING LOAD ScoreKey,Prediction RESIDENT ScoreBySplit;
+DROP TABLE ScoreBySplit;
+
+ScoreByCard:
+LOAD ScoreEntity & '|' & ScoreModel as ScoreCardKey,
+     If(Min(RawProbability)=Max(RawProbability),Min(RawProbability)) as Probability,
+     If(Min(RawPrediction)=Max(RawPrediction),Min(RawPrediction)) as Prediction
+RESIDENT ScoreRaw GROUP BY ScoreEntity,ScoreModel;
+MapAnyScore:
+MAPPING LOAD ScoreCardKey,Probability RESIDENT ScoreByCard;
+MapAnyPrediction:
+MAPPING LOAD ScoreCardKey,Prediction RESIDENT ScoreByCard;
+DROP TABLE ScoreByCard;
+DROP TABLE ScoreRaw;
+
+ShapRaw:
+LOAD Text(entity_id) as EID, model as Mdl, split as Smp,
+     AutoNumberHash128(Text(entity_id),model,split) as ShapKey,
+     source_column as Ftr, shap as Phi, rank as Rnk, base as B, scale as Scl
+FROM [lib://SOC/BI_parquet_files/fact_shap.parquet] (parquet);
+
+Shap:
+LOAD ShapKey, Ftr as Feature, Phi as SHAP, Abs(Phi) as AbsSHAP,
+     Rnk as ShapRank,
+     If(Rnk<=10,Ftr,'Прочие (сумма)') as LocalFeature
+RESIDENT ShapRaw;
+
+CardAgg:
+LOAD ShapKey, EID, Mdl, Smp,
+     Only(B) as Base, Count(DISTINCT B) as BaseCount,
+     Only(Scl) as Scale, Count(DISTINCT Scl) as ScaleCount,
+     Count(Ftr) as FeatureRows, Count(DISTINCT Ftr) as FeatureCount,
+     Sum(Phi) as TotalPhi,
+     Sum(If(ApplyMap('MapRuleFeature',Ftr,0)=1,Phi,0)) as RulePhi
+RESIDENT ShapRaw GROUP BY ShapKey,EID,Mdl,Smp;
+DROP TABLE ShapRaw;
+
+CardScores:
+LOAD *,
+     If(WildMatch(Smp,'productive*'),ApplyMap('MapScore',EID&'|'&Mdl&'|productive',Null()),
+        If(WildMatch(Smp,'test*'),ApplyMap('MapScore',EID&'|'&Mdl&'|test',Null()),ApplyMap('MapAnyScore',EID&'|'&Mdl,Null()))) as P,
+     If(WildMatch(Smp,'productive*'),ApplyMap('MapPrediction',EID&'|'&Mdl&'|productive',Null()),
+        If(WildMatch(Smp,'test*'),ApplyMap('MapPrediction',EID&'|'&Mdl&'|test',Null()),ApplyMap('MapAnyPrediction',EID&'|'&Mdl,Null()))) as Pred,
+     ApplyMap('MapFact',EID,Null()) as Y,
+     ApplyMap('MapRule',EID,Null()) as R,
+     ApplyMap('MapCrit',EID,Null()) as C,
+     1/(1+Exp(-(Base+TotalPhi))) as Rebuilt
+RESIDENT CardAgg;
+DROP TABLE CardAgg;
+
+CardChecked:
+LOAD *,
+     If(FeatureRows=73 and FeatureCount=73 and BaseCount=1 and ScaleCount=1 and Match(Scale,'log_odds','logit') and Abs(P-Rebuilt)<=0.0000005,1,0) as Checked,
+     If(Y=1 and Pred=1,'TP',If(Y=1 and Pred=0,'FN',If(Y=0 and Pred=1,'FP',If(Y=0 and Pred=0,'TN','Без метки')))) as Outc,
+     Hash128(Smp,Mdl,R,C) as PeerKey,
+     Hash128(Smp,Mdl) as SampleKey
+RESIDENT CardScores;
+DROP TABLE CardScores;
+
+// Сравнение похожих размеченных карточек в одном срезе и одной модели.
+PeerAgg:
+LOAD PeerKey, Count(Y) as PeerN, Sum(Y) as PeerPos
+RESIDENT CardChecked WHERE Checked=1 and Match(Y,0,1) and not IsNull(R) and not IsNull(C)
+GROUP BY PeerKey;
+LEFT JOIN(CardChecked) LOAD * RESIDENT PeerAgg;
+DROP TABLE PeerAgg;
+
+SampleAgg:
+LOAD SampleKey, Avg(Y) as SampleRate
+RESIDENT CardChecked WHERE Checked=1 and Match(Y,0,1) and not IsNull(R) and not IsNull(C)
+GROUP BY SampleKey;
+LEFT JOIN(CardChecked) LOAD * RESIDENT SampleAgg;
+DROP TABLE SampleAgg;
+
+CardSample:
+LOAD ShapKey, EID as EntityId, Mdl as Model, Smp as ShapSample,
+     Base as SHAPBase, Scale as SHAPScale, TotalPhi as SumSHAP, RulePhi as RuleSHAP,
+     P as Score, Pred as Prediction, Rebuilt as Reconstructed,
+     Abs(P-Rebuilt) as Residual, Checked as ValidSHAP, Outc as Outcome,
+     PeerN-1 as OtherN, If(PeerN>1,(PeerPos-Y)/(PeerN-1)) as OtherRate, SampleRate,
+     If(Checked=1 and Match(Y,0,1) and PeerN-1>=20,
+        If((Outc='TP' and RulePhi>0 and (PeerPos-Y)/(PeerN-1)>SampleRate) or (Outc='TN' and RulePhi<0 and (PeerPos-Y)/(PeerN-1)<SampleRate),'Согласуется с данными',
+        If((Outc='FN' and RulePhi<0 and (PeerPos-Y)/(PeerN-1)>SampleRate) or (Outc='FP' and RulePhi>0 and (PeerPos-Y)/(PeerN-1)<SampleRate),'Требует проверки'))) as Candidate,
+     If(PeerN>1,Abs(RulePhi)*Abs((PeerPos-Y)/(PeerN-1)-SampleRate)) as EvidenceStrength
+RESIDENT CardChecked;
+DROP TABLE CardChecked;
