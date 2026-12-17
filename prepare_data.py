@@ -1,4 +1,4 @@
-"""Copy the four required course files into a single local data folder."""
+"""Prepare local course data for the dashboards."""
 import argparse
 from pathlib import Path
 import shutil
@@ -27,3 +27,18 @@ if __name__=='__main__':
             if len(entries)!=1:raise RuntimeError(f'В архиве {name}: найдено {len(entries)}')
             with z.open(entries[0]) as src,(out/name).open('wb') as dst:shutil.copyfileobj(src,dst)
             print(out/name)
+
+    team_archives = list(a.source.rglob('IAVD_3.7_BI_team.zip'))
+    if team_archives:
+        team_archive = find(a.source, 'IAVD_3.7_BI_team.zip')
+        target = out / 'fact_importance.parquet'
+        with zipfile.ZipFile(team_archive) as archive:
+            entries = [
+                entry for entry in archive.infolist()
+                if not entry.is_dir() and Path(entry.filename).name == target.name
+            ]
+            if len(entries) != 1:
+                raise RuntimeError(f'В архиве {target.name}: найдено {len(entries)}')
+            with archive.open(entries[0]) as src, target.open('wb') as dst:
+                shutil.copyfileobj(src, dst)
+        print(target)

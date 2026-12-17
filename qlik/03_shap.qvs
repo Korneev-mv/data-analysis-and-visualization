@@ -6,7 +6,7 @@ SET DateFormat='DD.MM.YYYY';
 LET vShapThreshold=0.019259;
 
 Cards:
-LOAD Text(EntityId) as EntityId,
+LOAD Text(EntityId) as EntityId, Num(team) AS Team,
      rule as Rule, criticality as Criticality, verdict as Verdict, y as FactY,
      len_cmdline, len_commands, len_playbook, len_description, len_comment, len_object_links,
      sample_set as SampleSet
@@ -64,7 +64,7 @@ LOAD Text(entity_id) as EID, model as Mdl, split as Smp,
 FROM [lib://SOC/BI_parquet_files/fact_shap.parquet] (parquet);
 
 Shap:
-LOAD ShapKey, Ftr as Feature, Phi as SHAP, Abs(Phi) as AbsSHAP,
+LOAD ShapKey, Ftr as Feature, Phi as SHAP, Fabs(Phi) as AbsSHAP,
      Rnk as ShapRank,
      If(Rnk<=10,Ftr,'Прочие (сумма)') as LocalFeature
 RESIDENT ShapRaw;
@@ -94,7 +94,7 @@ DROP TABLE CardAgg;
 
 CardChecked:
 LOAD *,
-     If(FeatureRows=73 and FeatureCount=73 and BaseCount=1 and ScaleCount=1 and Match(Scale,'log_odds','logit') and Abs(P-Rebuilt)<=0.0000005,1,0) as Checked,
+     If(FeatureRows=73 and FeatureCount=73 and BaseCount=1 and ScaleCount=1 and Match(Scale,'log_odds','logit') and Fabs(P-Rebuilt)<=0.0000005,1,0) as Checked,
      If(Y=1 and Pred=1,'TP',If(Y=1 and Pred=0,'FN',If(Y=0 and Pred=1,'FP',If(Y=0 and Pred=0,'TN','Без метки')))) as Outc,
      Hash128(Smp,Mdl,R,C) as PeerKey,
      Hash128(Smp,Mdl) as SampleKey
@@ -120,11 +120,21 @@ CardSample:
 LOAD ShapKey, EID as EntityId, Mdl as Model, Smp as ShapSample,
      Base as SHAPBase, Scale as SHAPScale, TotalPhi as SumSHAP, RulePhi as RuleSHAP,
      P as Score, Pred as Prediction, Rebuilt as Reconstructed,
-     Abs(P-Rebuilt) as Residual, Checked as ValidSHAP, Outc as Outcome,
+     Fabs(P-Rebuilt) as Residual, Checked as ValidSHAP, Outc as Outcome,
      PeerN-1 as OtherN, If(PeerN>1,(PeerPos-Y)/(PeerN-1)) as OtherRate, SampleRate,
      If(Checked=1 and Match(Y,0,1) and PeerN-1>=20,
         If((Outc='TP' and RulePhi>0 and (PeerPos-Y)/(PeerN-1)>SampleRate) or (Outc='TN' and RulePhi<0 and (PeerPos-Y)/(PeerN-1)<SampleRate),'Согласуется с данными',
         If((Outc='FN' and RulePhi<0 and (PeerPos-Y)/(PeerN-1)>SampleRate) or (Outc='FP' and RulePhi>0 and (PeerPos-Y)/(PeerN-1)<SampleRate),'Требует проверки'))) as Candidate,
-     If(PeerN>1,Abs(RulePhi)*Abs((PeerPos-Y)/(PeerN-1)-SampleRate)) as EvidenceStrength
+     If(PeerN>1,Fabs(RulePhi)*Fabs((PeerPos-Y)/(PeerN-1)-SampleRate)) as EvidenceStrength
 RESIDENT CardChecked;
 DROP TABLE CardChecked;
+
+
+// Отдельная витрина. Выбор команды и карточки не ограничивает глобальные рейтинги.
+FACT_Importance:
+LOAD Text(source_column) as ImportanceFeature,
+     Text(sample) as ImportanceSample,
+     Text(model) as ImportanceModel,
+     Num(rank) as ImportanceRank,
+     Num(mean_abs_shap) as ImportanceMeanAbs
+FROM [lib://SOC/BI_parquet_files/fact_importance.parquet] (parquet);
